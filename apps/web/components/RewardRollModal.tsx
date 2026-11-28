@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Dices, Gift, Sparkles, X } from "lucide-react";
 import { rarityTier, type RarityTier, type RewardRoll } from "@/lib/rewardsApi";
+import { RewardGlow, RewardSparks, rewardEffects } from "@/components/RewardReveal";
 
 interface RewardRollModalProps {
   darkMode: boolean;
@@ -35,7 +36,8 @@ function prefersReducedMotion() {
 
 export default function RewardRollModal({ darkMode, roll, label = null, onClose }: RewardRollModalProps) {
   // Students who turned animations off skip the spin and see the result straight away.
-  const [revealed, setRevealed] = useState(prefersReducedMotion);
+  const [reducedMotion] = useState(prefersReducedMotion);
+  const [revealed, setRevealed] = useState(reducedMotion);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -62,6 +64,8 @@ export default function RewardRollModal({ darkMode, roll, label = null, onClose 
 
   const won = roll.rewardName !== null;
   const tier = won && roll.rarityPercent != null ? rarityTier(roll.rarityPercent) : null;
+  // UC20: rarer rewards land with more ceremony (RewardReveal), only once revealed.
+  const effects = revealed && won ? rewardEffects(tier, reducedMotion) : null;
   const heading = darkMode ? "text-white" : "text-gray-900";
   const muted = darkMode ? "text-gray-300" : "text-gray-600";
   const title = !revealed ? "Rolling for a reward…" : won ? "You won a reward!" : "No reward this time";
@@ -75,8 +79,9 @@ export default function RewardRollModal({ darkMode, roll, label = null, onClose 
         role="dialog"
         aria-modal="true"
         aria-labelledby="reward-roll-title"
-        className={`relative rounded-lg shadow-xl max-w-sm w-full p-6 text-center ${darkMode ? "bg-[var(--cp-card)]" : "bg-white"}`}
+        className={`relative isolate rounded-lg shadow-xl max-w-sm w-full p-6 text-center ${darkMode ? "bg-[var(--cp-card)]" : "bg-white"}`}
       >
+        {effects && <RewardGlow effects={effects} />}
         <button
           type="button"
           aria-label="Close reward roll"
@@ -88,11 +93,12 @@ export default function RewardRollModal({ darkMode, roll, label = null, onClose 
 
         {label && <p className={`text-xs font-medium uppercase tracking-wide mb-3 px-6 ${muted}`}>Finished: {label}</p>}
 
-        <div className="flex justify-center mb-4" aria-hidden="true">
+        <div className="relative flex justify-center mb-4" aria-hidden="true">
+          {effects && <RewardSparks effects={effects} />}
           {!revealed
             ? <Dices className="w-14 h-14 text-purple-600 animate-spin motion-reduce:animate-none" />
             : won
-              ? <Gift className="w-14 h-14 text-green-600" />
+              ? <Gift className={`w-14 h-14 text-green-600 ${effects?.entranceClass ?? ""}`} />
               : <Sparkles className={`w-14 h-14 ${darkMode ? "text-gray-500" : "text-gray-400"}`} />}
         </div>
 
@@ -101,7 +107,7 @@ export default function RewardRollModal({ darkMode, roll, label = null, onClose 
           <h2 id="reward-roll-title" className={`text-xl font-semibold ${heading}`}>{title}</h2>
 
           {revealed && won && (
-            <div className="mt-3">
+            <div className={`mt-3 ${effects?.entranceClass ?? ""}`}>
               <p className={`text-2xl font-bold ${heading}`}>{roll.rewardName}</p>
               {roll.rewardDescription && <p className={`mt-1 text-sm ${muted}`}>{roll.rewardDescription}</p>}
               {tier && (
