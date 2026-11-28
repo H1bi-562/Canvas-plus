@@ -1,15 +1,12 @@
 // UC20 – client side of the reward roll: the request the modal makes, and the event the
 // rest of the UI fires to ask for one.
 //
-// POST /api/rewards/roll is the RNG subtask's endpoint and is not in the repo yet. This
-// file is the contract the roll modal is built against, so the two can meet:
+// POST /api/rewards/roll (app/api/rewards/roll, queries/rewardRoll.js):
 //
 //   body      { trigger: "assignment" | "study_session", sourceID: <that row's id> }
 //   201       { roll: RewardRoll }   a roll happened; rewardName is null when it came up empty
-//   200/201   { roll: null }         nothing to roll for (no active reward is eligible)
+//   201       { roll: null }         nothing to roll for (no active reward can drop for this work)
 //   409       this assignment / session was already rolled for ("RewardRoll" unique indexes)
-//
-// Until that route exists the request 404s and RewardRollHost quietly shows nothing.
 
 import { apiRequest } from "@/lib/apiClient";
 
