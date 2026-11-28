@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import { pool } from "@canvasplus/database";
-import { enqueueJob, getJob } from "@canvasplus/database/queries/jobs";
+import { enqueueJob, getJob, traceJob } from "@canvasplus/database/queries/jobs";
 import { runOnce, runWorker } from "../src/worker";
+import { runTrace } from "../src/trace";
 import type { JobHandler } from "../src/handlers";
 
 // UC16: the worker process against a real queue -- one job end to end through the UC8
@@ -10,7 +11,18 @@ const TYPE = "schedule.assignments";
 const WORKER = { workerID: "test-worker" };
 let userID: string, courseID: string;
 
+// These tests empty the Job table and claim whatever job is due, so they must only ever
+// run inside the throwaway schema the integration runner creates (cp_test_...), never
+// against a real database. Refuse to start anywhere else.
+async function assertThrowawaySchema() {
+  const { rows: [{ schema }] } = await pool.query("SELECT current_schema() AS schema");
+  if (!String(schema).startsWith("cp_test_")) {
+    throw new Error(`Refusing to run job tests in schema "${schema}": run them with \`pnpm test:integration\`, which uses a throwaway schema.`);
+  }
+}
+
 beforeAll(async () => {
+  await assertThrowawaySchema();
   userID = (await pool.query("INSERT INTO \"User\" (email, name) VALUES ($1, 'Worker test') RETURNING id", [`worker-${crypto.randomUUID()}@example.invalid`])).rows[0].id;
   courseID = (await pool.query("INSERT INTO \"Course\" (name, \"canvasBaseURL\", \"canvasCourseID\") VALUES ('Worker course', 'test://worker', $1) RETURNING id", [crypto.randomUUID()])).rows[0].id;
 });
@@ -70,6 +82,10 @@ test("a handler that throws is retried later, and the error is kept on the job",
   expect(new Date(job.runAt).getTime()).toBeGreaterThan(Date.now());
   expect(await runOnce(WORKER)).toBeNull(); // backing off, so nothing is due
   expect(logged("error")[0]).toMatchObject({ event: "job.retry", jobID: id, error: "Canvas timed out" });
+  // The log line and the stored trail both carry where the error was thrown.
+  expect(logged("error")[0].stack).toMatch(/^Error: Canvas timed out\n\s+at /);
+  const trail = (await traceJob(id)).events;
+  expect(trail[2].data.stack).toBe(logged("error")[0].stack);
 });
 
 test("the last allowed attempt failing marks the job failed", async () => {
@@ -108,6 +124,45 @@ test("a worker that outlived its lease does not overwrite the worker that took o
   };
   expect(await runOnce(using(slow))).toBe("lost");
   expect(await getJob(userID, id)).toMatchObject({ status: "completed", attempts: 2, result: { by: "rescuer" } });
+  // The rescuer's start line says whose lease it took over, so the two workers' logs line up.
+  expect(logged("log").find(line => line.event === "job.started" && line.workerID === "rescuer")).toMatchObject({ takeoverFrom: "test-worker", attempt: 2 });
+});
+
+test("trace prints a failed job's whole story, stack included, and lists it among recent failures", async () => {
+  const { id } = await enqueueJob(userID, TYPE, { dailyStartHour: 6 }, { maxAttempts: 1 });
+  async function brokenHandler() { throw new RangeError("dailyEndHour must be after dailyStartHour"); }
+  expect(await runOnce(using(brokenHandler))).toBe("failed");
+
+  let out = "";
+  expect(await runTrace([id], (text) => { out += text; })).toBe(0);
+  expect(out).toContain(`Job ${id}  schedule.assignments  failed  (attempt 1 of 1)`);
+  expect(out).toContain("  payload  {\"dailyStartHour\":6}");
+  expect(out).toContain("  error    dailyEndHour must be after dailyStartHour");
+  expect(out).toMatch(/started\s+#1 {2}Started attempt 1 {2}\[worker test-worker\]/);
+  expect(out).toMatch(/failed\s+#1 {2}dailyEndHour must be after dailyStartHour {2}\[worker test-worker, \d+ms\]/);
+  expect(out).toContain("             | RangeError: dailyEndHour must be after dailyStartHour");
+  expect(out).toContain("brokenHandler");
+
+  out = "";
+  expect(await runTrace(["--failed", "5"], (text) => { out += text; })).toBe(0);
+  expect(out.split("\n")[0]).toContain(`${id}  schedule.assignments   failed    1/1  dailyEndHour must be after dailyStartHour`);
+
+  out = "";
+  expect(await runTrace(["--", "--recent"], (text) => { out += text; })).toBe(0); // pnpm may pass a leading "--"
+  expect(out).toContain(id);
+});
+
+test("trace explains itself when asked for something it cannot answer", async () => {
+  const outputs: string[] = [];
+  const run = async (args: string[]) => { let out = ""; const code = await runTrace(args, (text) => { out += text; }); outputs.push(out); return code; };
+  expect(await run([])).toBe(2);
+  expect(await run(["--failed", "0"])).toBe(2);
+  expect(await run(["--bogus"])).toBe(2);
+  expect(await run([crypto.randomUUID()])).toBe(1);
+  expect(await run(["not-a-uuid"])).toBe(1);
+  expect(outputs[0]).toContain("Usage:");
+  expect(outputs[1]).toContain("N must be a whole number from 1 to 100.");
+  expect(outputs[3]).toMatch(/^No job with id /);
 });
 
 test("the loop drains the queue, lets a handler log to the trail, and stops when told to", async () => {

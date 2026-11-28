@@ -20,6 +20,11 @@
 // A worker only finishes a job it still holds the lease on (lockedBy = workerID). If it
 // stalled past the lease and another worker took the job over, its late completeJob or
 // failJob matches nothing and returns null instead of overwriting the newer attempt.
+//
+// Tracing (UC16 logging): each event also records, in its data, which worker did it, how
+// long the attempt ran (durationMs), and for a failure the error's stack. Students see the
+// trail through getJob without those operator details (INTERNAL_EVENT_KEYS); the trace
+// command in apps/jobs (traceJob / listRecentJobs below) shows everything.
 
 import { pool } from "../client";
 import { HttpError } from "../errors.js";
@@ -30,6 +35,10 @@ export const DEFAULT_LEASE_SECONDS = 300;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ERROR_CHARS = 2000;
+const MAX_STACK_LINES = 15;
+// Event data a student never needs and should not see: server host names (worker ids)
+// and source paths (stacks). Kept in the database for the trace command.
+export const INTERNAL_EVENT_KEYS = ["workerID", "previousWorkerID", "stack"];
 const MAX_SCHEDULE_WINDOW_DAYS = 60;
 // A student has no reason to have more than a handful of jobs waiting; past this the
 // API says 429 rather than letting one account fill the queue for everyone.
@@ -86,6 +95,22 @@ export function publicJob(row) {
 }
 
 const errorText = (error) => String(error?.message ?? error ?? "Unknown error").slice(0, MAX_ERROR_CHARS);
+
+/** Where the error came from: the top of its stack, or null for a thrown string. */
+export function stackText(error) {
+  if (!(error instanceof Error) || typeof error.stack !== "string") return null;
+  return error.stack.split("\n").slice(0, MAX_STACK_LINES).join("\n").slice(0, MAX_ERROR_CHARS * 2);
+}
+
+/** An event as students see it: no operator-only keys, and no data at all if nothing is left. */
+export function publicEvent(event) {
+  if (!event.data || typeof event.data !== "object") return event;
+  const data = Object.fromEntries(Object.entries(event.data).filter(([key]) => !INTERNAL_EVENT_KEYS.includes(key)));
+  return { ...event, data: Object.keys(data).length ? data : null };
+}
+
+// Milliseconds since the current attempt started, as written into an event's data.
+const ATTEMPT_MS = "ROUND(EXTRACT(EPOCH FROM (NOW() - \"startedAt\")) * 1000)::int";
 
 // -- Submitting --------------------------------------------------------------
 
@@ -164,7 +189,7 @@ export async function getJob(userID, id) {
       ORDER BY at, id`,
     [id]
   );
-  return { ...publicJob(rows[0]), events: events.rows };
+  return { ...publicJob(rows[0]), events: events.rows.map(publicEvent) };
 }
 
 /** This user's jobs, newest first. Optional status filter; limit 1-100 (default 20). */
@@ -189,24 +214,31 @@ export async function listJobs(userID, { status, limit } = {}) {
  * Hand the next due job to this worker, or return null when there is nothing to do.
  * Due means queued with runAt reached, or running under a lease that ran out (its
  * worker died mid-job). Oldest runAt first. A dead job that already used its last
- * attempt is marked failed here rather than run again.
+ * attempt is marked failed here rather than run again. On a takeover the returned job
+ * has previousStatus "running" and previousWorkerID set, so the worker can log it.
  */
 export async function claimNextJob(workerID, { leaseSeconds = DEFAULT_LEASE_SECONDS } = {}) {
   await pool.query(
-    `WITH dead AS (
-       UPDATE "Job"
+    `WITH stale AS (
+       SELECT id, "lockedBy"
+         FROM "Job"
+        WHERE status = 'running' AND "lockedUntil" < NOW() AND attempts >= "maxAttempts"
+        FOR UPDATE SKIP LOCKED
+     ), dead AS (
+       UPDATE "Job" j
           SET status = 'failed', "finishedAt" = NOW(), "updatedAt" = NOW(), "lockedBy" = NULL, "lockedUntil" = NULL,
               "lastError" = 'The worker stopped responding and no attempts were left'
-        WHERE status = 'running' AND "lockedUntil" < NOW() AND attempts >= "maxAttempts"
-        RETURNING id, attempts, "lastError"
+         FROM stale
+        WHERE j.id = stale.id
+        RETURNING j.id, j.attempts, j."lastError", stale."lockedBy"
      )
-     INSERT INTO "JobEvent" ("jobID", event, attempt, message)
-     SELECT id, 'failed', attempts, "lastError" FROM dead`
+     INSERT INTO "JobEvent" ("jobID", event, attempt, message, data)
+     SELECT id, 'failed', attempts, "lastError", jsonb_strip_nulls(jsonb_build_object('workerID', "lockedBy")) FROM dead`
   );
 
   const { rows } = await pool.query(
     `WITH next AS (
-       SELECT id, status AS "previousStatus"
+       SELECT id, status AS "previousStatus", "lockedBy" AS "previousWorkerID"
          FROM "Job"
         WHERE (status = 'queued' AND "runAt" <= NOW())
            OR (status = 'running' AND "lockedUntil" < NOW())
@@ -219,13 +251,15 @@ export async function claimNextJob(workerID, { leaseSeconds = DEFAULT_LEASE_SECO
               "lockedUntil" = NOW() + make_interval(secs => $2), "startedAt" = NOW(), "updatedAt" = NOW()
          FROM next
         WHERE j.id = next.id
-        RETURNING j.*, next."previousStatus"
+        RETURNING j.*, next."previousStatus", next."previousWorkerID"
      ), logged AS (
-       INSERT INTO "JobEvent" ("jobID", event, attempt, message)
+       INSERT INTO "JobEvent" ("jobID", event, attempt, message, data)
        SELECT id, 'started', attempts,
               CASE WHEN "previousStatus" = 'running'
-                   THEN 'Taken over by ' || $1 || ' after the previous worker''s lease ran out'
-                   ELSE 'Claimed by ' || $1 END
+                   THEN 'Started attempt ' || attempts || ' after the previous worker''s lease ran out'
+                   ELSE 'Started attempt ' || attempts END,
+              jsonb_strip_nulls(jsonb_build_object('workerID', $1::text,
+                'previousWorkerID', CASE WHEN "previousStatus" = 'running' THEN "previousWorkerID" END))
          FROM claimed
      )
      SELECT * FROM claimed`,
@@ -249,8 +283,8 @@ export async function completeJob(job, workerID, result = null) {
         WHERE id = $1 AND status = 'running' AND "lockedBy" = $2
         RETURNING *
      ), logged AS (
-       INSERT INTO "JobEvent" ("jobID", event, attempt, message)
-       SELECT id, 'completed', attempts, 'Completed' FROM done
+       INSERT INTO "JobEvent" ("jobID", event, attempt, message, data)
+       SELECT id, 'completed', attempts, 'Completed', jsonb_build_object('durationMs', ${ATTEMPT_MS}, 'workerID', $2::text) FROM done
      )
      SELECT * FROM done`,
     [job.id, workerID, result === null || result === undefined ? null : JSON.stringify(result)]
@@ -262,7 +296,8 @@ export async function completeJob(job, workerID, result = null) {
  * Record a failed attempt. With attempts left the job goes back to queued, due again
  * after retryDelaySeconds; otherwise (or with retry: false, for errors a second try
  * cannot fix) it is failed for good. Returns the job, or null when this worker no
- * longer holds it.
+ * longer holds it. The message goes on the job (students see it); the stack only into
+ * the event's operator data.
  */
 export async function failJob(job, workerID, error, { retry = true } = {}) {
   const willRetry = retry && job.attempts < job.maxAttempts;
@@ -276,11 +311,14 @@ export async function failJob(job, workerID, error, { retry = true } = {}) {
         RETURNING *
      ), logged AS (
        INSERT INTO "JobEvent" ("jobID", event, attempt, message, data)
-       SELECT id, $6, attempts, $3, CASE WHEN $4 = 'queued' THEN jsonb_build_object('retryInSeconds', $5::int) END
+       SELECT id, $6, attempts, $3,
+              jsonb_strip_nulls(jsonb_build_object(
+                'retryInSeconds', CASE WHEN $4 = 'queued' THEN $5::int END,
+                'durationMs', ${ATTEMPT_MS}, 'workerID', $2::text, 'stack', $7::text))
          FROM failed
      )
      SELECT * FROM failed`,
-    [job.id, workerID, errorText(error), willRetry ? "queued" : "failed", retryDelaySeconds(job.attempts), willRetry ? "retry_scheduled" : "failed"]
+    [job.id, workerID, errorText(error), willRetry ? "queued" : "failed", retryDelaySeconds(job.attempts), willRetry ? "retry_scheduled" : "failed", stackText(error)]
   );
   return rows[0] ?? null;
 }
@@ -296,4 +334,41 @@ export async function logJobEvent(job, message, data = null) {
     "INSERT INTO \"JobEvent\" (\"jobID\", event, attempt, message, data) VALUES ($1, 'log', $2, $3, $4)",
     [job.id, job.attempts, String(message).slice(0, MAX_ERROR_CHARS), data === null ? null : JSON.stringify(data)]
   );
+}
+
+// -- Operator tools (the trace command in apps/jobs) -------------------------
+// Not scoped to a user and not filtered: they show lease details, worker ids, and stacks.
+// Only the trace command calls these; never route them to students.
+
+/** Everything recorded about one job, or null if there is no such job. */
+export async function traceJob(id) {
+  if (typeof id !== "string" || !UUID.test(id)) return null;
+  const { rows } = await pool.query("SELECT * FROM \"Job\" WHERE id = $1", [id]);
+  if (rows.length === 0) return null;
+  const events = await pool.query(
+    `SELECT event, attempt, message, data, at
+       FROM "JobEvent"
+      WHERE "jobID" = $1
+      ORDER BY at, id`,
+    [id]
+  );
+  return { ...rows[0], events: events.rows };
+}
+
+/**
+ * The most recently updated jobs across every user, optionally of one status; limit 1-100.
+ * @param {{ status?: string, limit?: number }} [options]
+ */
+export async function listRecentJobs({ status, limit = 10 } = {}) {
+  if (status !== undefined && !JOB_STATUSES.includes(status)) throw new HttpError(400, "Unknown job status");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new HttpError(400, "limit must be between 1 and 100");
+  const { rows } = await pool.query(
+    `SELECT id, "userID", type, status, attempts, "maxAttempts", "lastError", "runAt", "createdAt", "updatedAt"
+       FROM "Job"
+      WHERE ($1::text IS NULL OR status = $1)
+      ORDER BY "updatedAt" DESC, id
+      LIMIT $2`,
+    [status ?? null, limit]
+  );
+  return rows;
 }

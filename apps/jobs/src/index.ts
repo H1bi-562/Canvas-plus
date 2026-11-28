@@ -11,6 +11,15 @@ if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required.");
 
 const { pool } = await import("@canvasplus/database");
 const { runWorker } = await import("./worker");
+const { errorFields, log } = await import("./logger");
+
+// Anything that escapes the worker loop still leaves one traceable line before the exit.
+for (const event of ["uncaughtException", "unhandledRejection"] as const) {
+  process.once(event, (error) => {
+    log.error("worker.crashed", { event, ...errorFields(error) });
+    process.exit(1);
+  });
+}
 
 const stop = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stop.abort());

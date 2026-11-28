@@ -1,14 +1,25 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
 import { db, pool } from "../src/client";
 import { user } from "../src/schema";
-import { MAX_OPEN_JOBS_PER_USER, claimNextJob, completeJob, enqueueJob, failJob, getJob, listJobs, logJobEvent, publicJob, retryDelaySeconds } from "../src/queries/jobs.js";
+import { MAX_OPEN_JOBS_PER_USER, claimNextJob, completeJob, enqueueJob, failJob, getJob, listJobs, listRecentJobs, logJobEvent, publicJob, retryDelaySeconds, traceJob } from "../src/queries/jobs.js";
 
 // UC16: the queue's own guarantees -- validation, dedupe, one worker per job, retries,
 // leases, and the event trail. apps/jobs tests the worker loop built on top of these.
 const TYPE = "schedule.assignments";
 let alice: string, bob: string;
 
+// These tests empty the Job table and claim whatever job is due, so they must only ever
+// run inside the throwaway schema the integration runner creates (cp_test_...), never
+// against a real database. Refuse to start anywhere else.
+async function assertThrowawaySchema() {
+  const { rows: [{ schema }] } = await pool.query("SELECT current_schema() AS schema");
+  if (!String(schema).startsWith("cp_test_")) {
+    throw new Error(`Refusing to run job tests in schema "${schema}": run them with \`pnpm test:integration\`, which uses a throwaway schema.`);
+  }
+}
+
 beforeAll(async () => {
+  await assertThrowawaySchema();
   const rows = await db.insert(user).values([
     { name: "Alice", email: `jobs-alice-${crypto.randomUUID()}@example.invalid` },
     { name: "Bob", email: `jobs-bob-${crypto.randomUUID()}@example.invalid` }
@@ -118,6 +129,7 @@ test("complete stores the result, and only for the worker holding the lease", as
   expect(done.finishedAt).toBeTruthy();
   expect(done.events.map((e: { event: string }) => e.event)).toEqual(["queued", "started", "log", "completed"]);
   expect(done.events[2]).toMatchObject({ message: "placed 2 of 3 assignments", data: { placed: 2 }, attempt: 1 });
+  expect(done.events[1].message).toBe("Started attempt 1");
 });
 
 test("a failed attempt is retried after a backoff, then fails for good when attempts run out", async () => {
@@ -161,7 +173,12 @@ test("a job whose worker died is taken over once its lease runs out", async () =
   expect(await completeJob(stalled, "worker-a", { late: true })).toBeNull();
   expect(await completeJob(rescued, "worker-b", { ok: true })).toMatchObject({ status: "completed" });
   const trail = (await getJob(alice, id)).events;
-  expect(trail[2].message).toBe("Taken over by worker-b after the previous worker's lease ran out");
+  expect(trail[2].message).toBe("Started attempt 2 after the previous worker's lease ran out");
+  // Which workers were involved is for the trace command, not for the student.
+  expect(trail.every((e: { data: Record<string, unknown> | null }) => !e.data?.workerID && !e.data?.previousWorkerID)).toBe(true);
+  const traced = await traceJob(id);
+  expect(traced.events[2].data).toEqual({ workerID: "worker-b", previousWorkerID: "worker-a" });
+  expect(rescued).toMatchObject({ previousStatus: "running", previousWorkerID: "worker-a" });
 });
 
 test("a job that dies on its last attempt is failed, not run forever", async () => {
@@ -171,6 +188,75 @@ test("a job that dies on its last attempt is failed, not run forever", async () 
   expect(await claimNextJob("worker-b")).toBeNull();
   expect(await getJob(alice, id)).toMatchObject({ status: "failed", attempts: 1, lastError: "The worker stopped responding and no attempts were left" });
   expect(await events(id)).toEqual(["queued", "started", "failed"]);
+  expect((await traceJob(id)).events[2].data).toEqual({ workerID: "worker-a" }); // the worker that went quiet
+});
+
+test("each attempt's outcome records how long it ran and which worker ran it", async () => {
+  const { id } = await enqueueJob(alice, TYPE, {}, { maxAttempts: 2 });
+  const first = await claimNextJob("worker-a");
+  await pool.query("UPDATE \"Job\" SET \"startedAt\" = NOW() - INTERVAL '1500 milliseconds' WHERE id = $1", [id]);
+  await failJob(first, "worker-a", new Error("slow and broken"));
+  await pool.query('UPDATE "Job" SET "runAt" = NOW() WHERE id = $1', [id]);
+  const second = await claimNextJob("worker-b");
+  await pool.query("UPDATE \"Job\" SET \"startedAt\" = NOW() - INTERVAL '250 milliseconds' WHERE id = $1", [id]);
+  await completeJob(second, "worker-b", { ok: true });
+
+  const trail = (await traceJob(id)).events;
+  expect(trail.map((e: { event: string }) => e.event)).toEqual(["queued", "started", "retry_scheduled", "started", "completed"]);
+  expect(trail[1].data).toEqual({ workerID: "worker-a" });
+  expect(trail[2].data).toMatchObject({ workerID: "worker-a", retryInSeconds: 30 });
+  expect(trail[2].data.durationMs).toBeGreaterThanOrEqual(1500);
+  expect(trail[2].data.durationMs).toBeLessThan(5000);
+  expect(trail[4].data.workerID).toBe("worker-b");
+  expect(trail[4].data.durationMs).toBeGreaterThanOrEqual(250);
+  expect(trail[4].data.durationMs).toBeLessThan(1500);
+  // Students still see that it retried, how soon, and how long each attempt took -- just not which server ran it.
+  expect((await getJob(alice, id)).events.map((e: { data: unknown }) => e.data)).toEqual([
+    null, null, { retryInSeconds: 30, durationMs: trail[2].data.durationMs }, null, { durationMs: trail[4].data.durationMs }
+  ]);
+});
+
+test("a failure keeps its stack for tracing, and only the message reaches the student", async () => {
+  const { id } = await enqueueJob(alice, TYPE, {}, { maxAttempts: 1 });
+  const job = await claimNextJob("worker-a");
+  function placeAssignments() { throw new TypeError("Cannot read properties of undefined (reading 'dueAt')"); }
+  try { placeAssignments(); } catch (error) { await failJob(job, "worker-a", error); }
+
+  const traced = await traceJob(id);
+  expect(traced.lastError).toBe("Cannot read properties of undefined (reading 'dueAt')");
+  const stack = traced.events[2].data.stack as string;
+  expect(stack.split("\n")[0]).toBe("TypeError: Cannot read properties of undefined (reading 'dueAt')");
+  expect(stack).toContain("placeAssignments");
+  expect(stack.split("\n").length).toBeLessThanOrEqual(15);
+
+  const seen = await getJob(alice, id);
+  expect(seen.lastError).toBe("Cannot read properties of undefined (reading 'dueAt')");
+  expect(JSON.stringify(seen)).not.toContain("placeAssignments");
+  expect(Object.keys(seen.events[2].data)).toEqual(["durationMs"]);
+});
+
+test("a thrown string fails the job without a stack", async () => {
+  const { id } = await enqueueJob(alice, TYPE, {}, { maxAttempts: 1 });
+  await failJob(await claimNextJob("worker-a"), "worker-a", "plain string");
+  const data = (await traceJob(id)).events[2].data;
+  expect(data).not.toHaveProperty("stack");
+  expect(data.workerID).toBe("worker-a");
+});
+
+test("the trace view sees any student's job in full; the recent list spans students", async () => {
+  const mine = await enqueueJob(alice, TYPE, { dailyStartHour: 1 });
+  const theirs = await enqueueJob(bob, TYPE, { dailyStartHour: 2 });
+  await pool.query("UPDATE \"Job\" SET status = 'failed', \"lastError\" = 'boom', \"updatedAt\" = NOW() + INTERVAL '1 second' WHERE id = $1", [theirs.id]);
+
+  expect(await traceJob(theirs.id)).toMatchObject({ id: theirs.id, userID: bob, dedupeKey: expect.any(String), lockedBy: null });
+  expect(await traceJob(crypto.randomUUID())).toBeNull();
+  expect(await traceJob("not-a-uuid")).toBeNull();
+
+  expect((await listRecentJobs()).map((j: { id: string }) => j.id)).toEqual([theirs.id, mine.id]);
+  expect((await listRecentJobs({ status: "failed" })).map((j: { id: string }) => j.id)).toEqual([theirs.id]);
+  expect(await listRecentJobs({ limit: 1 })).toHaveLength(1);
+  await expect(listRecentJobs({ status: "exploded" })).rejects.toMatchObject({ status: 400 });
+  await expect(listRecentJobs({ limit: 0 })).rejects.toMatchObject({ status: 400 });
 });
 
 test("students only ever see their own jobs, without lease internals", async () => {

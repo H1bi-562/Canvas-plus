@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test } from "vitest";
 import { pool } from "@canvasplus/database";
 import { auth } from "@canvasplus/auth/server";
 import { claimNextJob, completeJob } from "@canvasplus/database/queries/jobs";
@@ -11,11 +11,23 @@ const req = (method = "GET", cookie = "", body?: object, { origin = "http://loca
   new Request(`http://localhost:3000/api/jobs${query}`, { method, headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
 const params = (id: string) => ({ params: Promise.resolve({ id }) });
 
+// These tests empty the Job table and claim whatever job is due, so they must only ever
+// run inside the throwaway schema the integration runner creates (cp_test_...), never
+// against a real database. Refuse to start anywhere else.
+async function assertThrowawaySchema() {
+  const { rows: [{ schema }] } = await pool.query("SELECT current_schema() AS schema");
+  if (!String(schema).startsWith("cp_test_")) {
+    throw new Error(`Refusing to run job tests in schema "${schema}": run them with \`pnpm test:integration\`, which uses a throwaway schema.`);
+  }
+}
+
 async function register() {
   const response = await auth.handler(new Request("http://localhost:3000/api/auth/sign-up/email", { method: "POST", headers: { "Content-Type": "application/json", Origin: "http://localhost:3000" }, body: JSON.stringify({ name: "Test", email: `${crypto.randomUUID()}@example.invalid`, password: "Regression-password-2026!" }) }));
   expect(response.ok).toBe(true);
   return { cookie: response.headers.getSetCookie().map(value => value.split(";")[0]).join("; "), user: (await response.json()).user };
 }
+
+beforeAll(assertThrowawaySchema);
 
 test("submitting needs a signed-in student, a trusted origin, a known type, and a valid payload", async () => {
   const { cookie } = await register();
@@ -62,6 +74,7 @@ test("a submitted job is accepted, deduplicated, and can be followed to its resu
   const done = await (await read(req("GET", alice.cookie), params(job.id))).json();
   expect(done).toMatchObject({ status: "completed", result: { scheduled: [], unscheduled: [] }, lastError: null });
   expect(done.events.map((e: { event: string }) => e.event)).toEqual(["queued", "started", "completed"]);
+  expect(JSON.stringify(done)).not.toContain("test-worker"); // server host names stay out of the student's view
 
   expect((await list(req("GET", alice.cookie, undefined, { query: "?status=exploded" }))).status).toBe(400);
   expect((await list(req("GET", alice.cookie, undefined, { query: "?limit=0" }))).status).toBe(400);

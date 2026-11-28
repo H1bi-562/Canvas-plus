@@ -6,7 +6,10 @@
 
 import { claimNextJob, completeJob, failJob, logJobEvent, DEFAULT_LEASE_SECONDS } from "@canvasplus/database/queries/jobs";
 import { handlers as defaultHandlers, type ClaimedJob, type JobHandler } from "./handlers";
-import { log } from "./logger";
+import { errorFields, log } from "./logger";
+
+/** A claimed job as claimNextJob returns it; a takeover also says whose lease ran out. */
+type Claimed = ClaimedJob & { previousStatus?: string; previousWorkerID?: string | null };
 
 export interface WorkerOptions {
   /** Unique per process; it is what a lease is held under. */
@@ -38,12 +41,12 @@ const isPermanent = (error: unknown) => {
 
 /** Claim and run at most one job. */
 export async function runOnce({ workerID, handlers = defaultHandlers, leaseSeconds = DEFAULT_LEASE_SECONDS, timeoutMs }: WorkerOptions): Promise<Outcome> {
-  const job: ClaimedJob | null = await claimNextJob(workerID, { leaseSeconds });
+  const job: Claimed | null = await claimNextJob(workerID, { leaseSeconds });
   if (!job) return null;
 
   const began = Date.now();
   const about = { jobID: job.id, type: job.type, userID: job.userID, attempt: job.attempts, workerID };
-  log.info("job.started", about);
+  log.info("job.started", { ...about, maxAttempts: job.maxAttempts, ...(job.previousStatus === "running" ? { takeoverFrom: job.previousWorkerID } : {}) });
 
   const finish = (outcome: Exclude<Outcome, null>, extra: Record<string, unknown> = {}) => {
     (outcome === "completed" ? log.info : log.error)(`job.${outcome}`, { ...about, durationMs: Date.now() - began, ...extra });
@@ -68,10 +71,9 @@ export async function runOnce({ workerID, handlers = defaultHandlers, leaseSecon
     // No row back: the lease ran out mid-run and another worker owns the job now.
     return finish(saved ? "completed" : "lost");
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
     const saved = await failJob(job, workerID, error, { retry: !isPermanent(error) });
-    if (!saved) return finish("lost", { error: message });
-    return finish(saved.status === "queued" ? "retry" : "failed", { error: message, ...(saved.status === "queued" ? { retryAt: saved.runAt } : {}) });
+    if (!saved) return finish("lost", errorFields(error));
+    return finish(saved.status === "queued" ? "retry" : "failed", { ...errorFields(error), ...(saved.status === "queued" ? { retryAt: saved.runAt } : {}) });
   }
 }
 
@@ -94,7 +96,7 @@ export async function runWorker({ pollMs = 2000, signal, ...options }: WorkerOpt
     try {
       outcome = await runOnce(options);
     } catch (error) {
-      log.error("worker.poll_failed", { workerID: options.workerID, error: error instanceof Error ? error.message : String(error) });
+      log.error("worker.poll_failed", { workerID: options.workerID, ...errorFields(error) });
     }
     if (outcome === null) await sleep(pollMs, signal);
   }
