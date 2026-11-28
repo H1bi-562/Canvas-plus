@@ -158,7 +158,14 @@ PostgreSQL is the queue, so there is nothing extra to install: run `pnpm dev:job
 
 The queue rules are in `packages/database/src/queries/jobs.js`.
 To add a job type, add it to `JOB_TYPES` there with a payload check and give it a handler in `apps/jobs/src/handlers.ts`; a test fails until both exist.
-To trace a job, read `events` on `GET /api/jobs/:id`, or search the worker's output for the job id: it logs one JSON line per step.
+To trace a job, run `pnpm --filter @canvasplus/jobs trace <job id>`: it prints the job and every event, timed from when it was queued, with the worker that ran each attempt, how long it took, and the stack of any failure.
+`trace --failed` lists the most recent failed jobs and `trace --recent` the most recent jobs of any status; both read `DATABASE_URL` from `.env` and see every student's jobs, so they are for the team, not for students.
+Students see the same trail through `events` on `GET /api/jobs/:id`, without worker names or stacks.
+The worker also logs one JSON line per step, stack included on a failure, so `grep <job id>` over its output tells the same story.
+
+Offline mode: `submitJobOrQueue` (`apps/web/lib/offlineJobs.ts`) submits a job, or, when the browser has no connection, keeps it in `localStorage` for that student.
+The dashboard sends what is waiting when it opens and whenever the connection comes back, oldest first; a request the server refuses is dropped with its reason, and one waiting more than 7 days is dropped unsent.
+Only job submissions are held this way, because the queue's dedupe makes sending one twice harmless.
 `schedule.assignments` runs the UC8 scheduler (`queries/scheduler.js`).
 
 ## Custom rewards (UC20)
@@ -166,4 +173,5 @@ To trace a job, read `events` on `GET /api/jobs/:id`, or search the worker's out
 `Reward` holds the rewards a student writes for themselves: a name, a rarity (`rarityPercent`, the drop chance), and requirements (`trigger`, `minStudyMinutes`, `requireOnTime`).
 `RewardRoll` records every roll, including empty ones, and its unique indexes allow one roll per assignment and per study session.
 Marking an assignment done or ending a study session calls `requestRewardRoll` (`apps/web/lib/rewardsApi.ts`); `RewardRollHost` posts to `/api/rewards/roll` and shows the outcome in `RewardRollModal`.
-That roll endpoint is not built yet; the response it needs to return is described at the top of `rewardsApi.ts`, and until it exists finishing work shows no modal.
+The roll (`packages/database/src/queries/rewardRoll.js`) picks at most one of the student's active rewards whose trigger and requirements the finished work meets. Each reward gets a slice of 0–100 as wide as its drop chance and the rest is an empty roll; if the chances add up past 100 they are shrunk to fit. Each assignment and study session can be rolled for once.
+A won reward lands with more ceremony the rarer it is (`apps/web/components/RewardReveal.tsx`, keyframes in `apps/web/styles/rewards.css`): Common fades in, Uncommon pops, Rare adds a glow in its tier colour, Epic a burst of sparks, Legendary a bigger burst and a shine. With reduced motion on, nothing moves and rare rewards keep a still ring in their colour.
