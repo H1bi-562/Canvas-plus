@@ -8,6 +8,7 @@ import { Assignment, fetchAssignments } from "@/lib/assignmentsApi";
 import { ApiError, logout } from "@/lib/apiClient";
 import { fetchLayout, saveTheme, type LayoutItem, type LayoutResponse } from "@/app/(dashboard)/assignments/_api/layoutApi";
 import { clearPreferences, readPreferences, subscribePreferences, writePreferences } from "@/lib/preferencesCache";
+import { usePendingJobSync } from "@/lib/offlineJobs";
 import { DEFAULT_THEME, getTheme, type ThemeId } from "@canvasplus/ui/themes";
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
@@ -65,6 +66,10 @@ function useDashboardState(initialName: string, userId: string) {
     router.replace("/login");
     router.refresh();
   }, [router, userId]);
+
+  // UC16 offline mode: job requests saved while offline are sent when the dashboard opens
+  // and whenever the connection comes back.
+  usePendingJobSync(userId);
 
   /** Resolves true when the list loaded. refresh lets the server re-sync a stale Canvas copy first. */
   const loadAssignments = useCallback(async (refresh = true) => {
