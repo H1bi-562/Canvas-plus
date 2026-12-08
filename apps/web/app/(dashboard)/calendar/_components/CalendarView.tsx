@@ -15,6 +15,7 @@ import {
   timeLabel
 } from "@/lib/googleCalendarApi";
 import WeekView, { type CalendarAssignment, priorityChip } from "./WeekView";
+import SmartSchedulerButton from "./SmartSchedulerButton";
 
 
 interface CalendarViewProps {
@@ -294,11 +295,7 @@ export default function CalendarView({
         )}
 
         {/* Smart Scheduler Button */}
-        <div className="flex justify-center">
-          <button className="bg-gradient-to-r from-yellow-500 to-orange-500 hover:from-yellow-600 hover:to-orange-600 text-white py-4 px-12 rounded-lg shadow-lg transition-all transform hover:scale-105 text-lg font-semibold">
-            Run Smart Scheduler
-          </button>
-        </div>
+        <SmartSchedulerButton darkMode={darkMode} assignments={assignments} />
       </div>
 
       {selectedEvent && <EventDialog event={selectedEvent} darkMode={darkMode} onClose={() => setSelectedEvent(null)} />}
