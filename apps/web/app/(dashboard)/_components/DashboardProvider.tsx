@@ -31,6 +31,49 @@ function useDashboardState(initialName: string, userId: string) {
     "twitter.com",
     "reddit.com"
   ]);
+  const [focusSettingsLoaded, setFocusSettingsLoaded] = useState(false);
+
+  // Keep the user's Focus Mode settings available to the extension without
+  // putting them in the database. The extension's content script reads this
+  // same origin-local value and forwards it to its service worker.
+  const publishFocusSettings = useCallback((enabled: boolean, sites: string[]) => {
+    const payload = {
+      source: "canvasplus-web",
+      type: "FOCUS_SETTINGS",
+      enabled,
+      sites: sites.filter((site) => site.trim().length > 0)
+    };
+
+    try {
+      localStorage.setItem("canvasplus:focus-settings", JSON.stringify(payload));
+    } catch {
+      // Continue publishing through postMessage if storage is unavailable.
+    }
+    window.postMessage(payload, window.location.origin);
+  }, []);
+
+  // Restore the last list when the dashboard opens, then publish it to the
+  // extension. This keeps settings after refresh and after the popup closes.
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem("canvasplus:focus-settings");
+      if (raw) {
+        const saved = JSON.parse(raw) as { enabled?: boolean; sites?: unknown };
+        if (typeof saved.enabled === "boolean") setFocusModeEnabled(saved.enabled);
+        if (Array.isArray(saved.sites)) {
+          setBlockedSites(saved.sites.filter((site): site is string => typeof site === "string"));
+        }
+      }
+    } catch {
+      // Use the defaults if the saved browser value is malformed.
+    } finally {
+      setFocusSettingsLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (focusSettingsLoaded) publishFocusSettings(focusModeEnabled, blockedSites);
+  }, [blockedSites, focusModeEnabled, focusSettingsLoaded, publishFocusSettings]);
 
   // Profile/Settings state
   const [aiApiKey, setAiApiKey] = useState("");

@@ -1,17 +1,46 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "wxt";
-import { getWebAppUrl } from "./lib/webAppUrl";
 
 export default defineConfig({
-  vite: () => ({ plugins: [react()] }),
-  // A function, so WXT_WEB_APP_URL from the .env files is loaded before it is read.
+  // Keep the WXT server away from the Next.js web app on port 3000
+  dev: {
+    server: {
+      port: 3001,
+      origin: "http://localhost:3001",
+      strictPort: true
+    }
+  },
+
+  vite: () => ({
+    plugins: [react()]
+  }),
+
   manifest: () => {
-    const app = new URL(getWebAppUrl(process.env.WXT_WEB_APP_URL));
     return {
-      name: "CanvasPlus", description: "Your top CanvasPlus priorities at a glance", action: { default_title: "CanvasPlus" },
-      // Only the web app: the popup reads its API with the student's session cookie. Match patterns cover every port.
-      host_permissions: [`${app.protocol}//${app.hostname}/*`],
-      browser_specific_settings: { gecko: { id: "canvasplus@example.invalid", data_collection_permissions: { required: ["none"] } } }
+      name: "CanvasPlus",
+      description: "Your top CanvasPlus priorities at a glance",
+      action: {
+        default_title: "CanvasPlus"
+      },
+
+      permissions: [
+        "declarativeNetRequestWithHostAccess",
+        "storage"
+      ],
+
+      // Needed to block the sites entered in Focus Mode
+      host_permissions: [
+        "<all_urls>"
+      ],
+
+      browser_specific_settings: {
+        gecko: {
+          id: "canvasplus@example.invalid",
+          data_collection_permissions: {
+            required: ["none"]
+          }
+        }
+      }
     };
   }
 });
