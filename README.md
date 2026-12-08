@@ -29,6 +29,7 @@ The database package retains parameterized PostgreSQL queries for the existing a
 | --- | --- |
 | `apps/web` | Next.js pages and authenticated API routes |
 | `apps/extension` | WXT toolbar popup with the priority list and a link to the web app |
+| `apps/jobs` | Background worker that runs queued jobs (UC16) |
 | `packages/auth` | Better Auth server and browser entry points |
 | `packages/database` | Drizzle schema, migrations, encrypted secrets, and domain queries |
 | `packages/tailwindcss` | Shared Tailwind v4 CSS and PostCSS configuration |
@@ -140,8 +141,39 @@ The assignment details panel shows the assignment's category, its share of the f
 The math follows Canvas's current grade and lives in `apps/web/lib/gradeImpact.ts`; it ignores drop-lowest rules.
 Run `pnpm db:migrate` after pulling: the list query reads the new columns.
 
-The existing AI actions, notifications, and website-blocking controls remain presentation-only features.
-The extension does not block websites.
+AI Summary (UC13) and Break into Tasks (UC10) work without a key using a built-in, deterministic method; with an AI key saved in Settings they call an OpenAI-compatible model (`OPENAI_BASE_URL`, `OPENAI_MODEL`, default gpt-4o-mini) and summaries are cached per assignment content so the same text is not sent twice.
+Website blocking (UC9) is done by the extension: the Focus page sends the block list to it, and it blocks those sites with `declarativeNetRequest` while Focus Mode is on.
+The Calendar page's Run Smart Scheduler button queues the UC8 `schedule.assignments` job and lists the study blocks it placed; those blocks are saved as `CalendarEvent` rows and are not yet copied to Google Calendar.
+Notification toggles are still presentation-only.
 Password reset needs a mail provider and reset-email integration; the UI now states that it is unconfigured instead of claiming an email was sent.
 
 Before/after screenshots and visual verification notes are in `docs/refactor-baseline`.
+
+## Job queue (UC16)
+
+Work that should not hold up a request is queued as a row in `Job` and run by the worker in `apps/jobs`.
+PostgreSQL is the queue, so there is nothing extra to install: run `pnpm dev:jobs` next to `pnpm dev` (it reads the same `.env`), and start more than one if you like, because a job is claimed with `FOR UPDATE SKIP LOCKED` and only ever goes to one worker.
+
+- `POST /api/jobs` with `{ "type": "schedule.assignments", "payload": {} }` answers 202 with the queued job. The same request while the first is still open returns that job with `deduplicated: true`.
+- `GET /api/jobs/:id` returns the status (`queued`, `running`, `completed`, `failed`), the result or last error, and the job's event trail. `GET /api/jobs?status=failed` lists the student's own jobs.
+- A failed attempt is retried after 30 seconds, then 1 minute, doubling up to an hour, for `maxAttempts` (3) tries. A worker that dies mid-job loses its lease after 5 minutes and another worker takes the job over.
+
+The queue rules are in `packages/database/src/queries/jobs.js`.
+To add a job type, add it to `JOB_TYPES` there with a payload check and give it a handler in `apps/jobs/src/handlers.ts`; a test fails until both exist.
+To trace a job, run `pnpm --filter @canvasplus/jobs trace <job id>`: it prints the job and every event, timed from when it was queued, with the worker that ran each attempt, how long it took, and the stack of any failure.
+`trace --failed` lists the most recent failed jobs and `trace --recent` the most recent jobs of any status; both read `DATABASE_URL` from `.env` and see every student's jobs, so they are for the team, not for students.
+Students see the same trail through `events` on `GET /api/jobs/:id`, without worker names or stacks.
+The worker also logs one JSON line per step, stack included on a failure, so `grep <job id>` over its output tells the same story.
+
+Offline mode: `submitJobOrQueue` (`apps/web/lib/offlineJobs.ts`) submits a job, or, when the browser has no connection, keeps it in `localStorage` for that student.
+The dashboard sends what is waiting when it opens and whenever the connection comes back, oldest first; a request the server refuses is dropped with its reason, and one waiting more than 7 days is dropped unsent.
+Only job submissions are held this way, because the queue's dedupe makes sending one twice harmless.
+`schedule.assignments` runs the UC8 scheduler (`queries/scheduler.js`).
+
+## Custom rewards (UC20)
+
+`Reward` holds the rewards a student writes for themselves: a name, a rarity (`rarityPercent`, the drop chance), and requirements (`trigger`, `minStudyMinutes`, `requireOnTime`).
+`RewardRoll` records every roll, including empty ones, and its unique indexes allow one roll per assignment and per study session.
+Marking an assignment done or ending a study session calls `requestRewardRoll` (`apps/web/lib/rewardsApi.ts`); `RewardRollHost` posts to `/api/rewards/roll` and shows the outcome in `RewardRollModal`.
+The roll (`packages/database/src/queries/rewardRoll.js`) picks at most one of the student's active rewards whose trigger and requirements the finished work meets. Each reward gets a slice of 0–100 as wide as its drop chance and the rest is an empty roll; if the chances add up past 100 they are shrunk to fit. Each assignment and study session can be rolled for once.
+A won reward lands with more ceremony the rarer it is (`apps/web/components/RewardReveal.tsx`, keyframes in `apps/web/styles/rewards.css`): Common fades in, Uncommon pops, Rare adds a glow in its tier colour, Epic a burst of sparks, Legendary a bigger burst and a shine. With reduced motion on, nothing moves and rare rewards keep a still ring in their colour.

@@ -5,11 +5,18 @@
 // (Config.modelKey, stored encrypted), it is used for a real LLM summary, with the
 // extractive summary as a safe fallback on any error. The result is stored on
 // AssignmentDetail.summary.
+//
+// UC10 -- wired through the AI output cache (aiCache.js) so clicking
+// "Regenerate AI Summary" doesn't call the (optionally paid) LLM again when
+// the assignment's title/description haven't changed since the last call.
+// The cache is keyed on title+description only (points: null below) since
+// those are the only fields that feed the summary prompt.
 
 import { pool } from "../client";
 import { HttpError } from "../errors.js";
 import { decrypt } from "../crypto.js";
 import { summarizeAssignment, htmlToText } from "./summarizeModel.js";
+import { withAICache } from "./aiCache.js";
 
 // OpenAI-compatible endpoint; override with env for any compatible provider.
 const OPENAI_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
@@ -69,34 +76,38 @@ async function llmSummary(apiKey, { title, description }) {
   }
 }
 
-/** Generate and store an AI summary for one assignment the student owns. */
+/**
+ * Generate and store an AI summary for one assignment the student owns.
+ * A cache hit (unchanged title/description since the last call) returns the
+ * stored summary without calling the LLM or the extractive summarizer again.
+ */
 export async function generateSummary(userID, assignmentID) {
   const assignment = await fetchAssignment(userID, assignmentID);
 
-  let summary = "";
-  let source = "extractive";
+  const detail = await withAICache(
+    { id: assignmentID, title: assignment.title, description: assignment.description, points: null },
+    async () => {
+      let summary = "";
+      let source = "extractive";
 
-  const apiKey = await getModelKey(userID);
-  if (apiKey) {
-    try {
-      summary = await llmSummary(apiKey, assignment);
-      if (summary) source = "ai";
-    } catch (err) {
-      console.error("AI summary failed, using extractive fallback:", err.message);
+      const apiKey = await getModelKey(userID);
+      if (apiKey) {
+        try {
+          summary = await llmSummary(apiKey, assignment);
+          if (summary) source = "ai";
+        } catch (err) {
+          console.error("AI summary failed, using extractive fallback:", err.message);
+        }
+      }
+      if (!summary) {
+        summary = summarizeAssignment(assignment);
+        source = apiKey ? "extractive-fallback" : "extractive";
+      }
+      if (!summary) throw new HttpError(422, "This assignment has no text to summarize");
+
+      return { summary, source };
     }
-  }
-  if (!summary) {
-    summary = summarizeAssignment(assignment);
-    source = apiKey ? "extractive-fallback" : "extractive";
-  }
-  if (!summary) throw new HttpError(422, "This assignment has no text to summarize");
-
-  await pool.query(
-    `INSERT INTO "AssignmentDetail" ("assignmentID", summary)
-     VALUES ($1, $2)
-     ON CONFLICT ("assignmentID") DO UPDATE SET summary = EXCLUDED.summary`,
-    [assignmentID, summary]
   );
 
-  return { assignmentID, summary, source };
+  return { assignmentID, summary: detail.summary, source: detail.summarySource };
 }
