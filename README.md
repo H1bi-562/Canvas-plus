@@ -141,8 +141,10 @@ The assignment details panel shows the assignment's category, its share of the f
 The math follows Canvas's current grade and lives in `apps/web/lib/gradeImpact.ts`; it ignores drop-lowest rules.
 Run `pnpm db:migrate` after pulling: the list query reads the new columns.
 
-The existing AI actions, notifications, and website-blocking controls remain presentation-only features.
-The extension does not block websites.
+AI Summary (UC13) and Break into Tasks (UC10) work without a key using a built-in, deterministic method; with an AI key saved in Settings they call an OpenAI-compatible model (`OPENAI_BASE_URL`, `OPENAI_MODEL`, default gpt-4o-mini) and summaries are cached per assignment content so the same text is not sent twice.
+Website blocking (UC9) is done by the extension: the Focus page sends the block list to it, and it blocks those sites with `declarativeNetRequest` while Focus Mode is on.
+The Calendar page's Run Smart Scheduler button queues the UC8 `schedule.assignments` job and lists the study blocks it placed; those blocks are saved as `CalendarEvent` rows and are not yet copied to Google Calendar.
+Notification toggles are still presentation-only.
 Password reset needs a mail provider and reset-email integration; the UI now states that it is unconfigured instead of claiming an email was sent.
 
 Before/after screenshots and visual verification notes are in `docs/refactor-baseline`.
